@@ -1,4 +1,4 @@
-const express = require('express');
+﻿const express = require('express');
 const http = require('http');
 const { Server } = require('socket.io');
 const path = require('path');
@@ -44,6 +44,12 @@ io.on('connection', (socket) => {
 
         io.to(roomId).emit('peer-joined', { socketId: socket.id, userInfo });
         socket.emit('room-joined-success', roomId);
+    });
+
+    // Encrypted chunk relay fallback when direct P2P DataConnection does not open
+    socket.on('p2p-relay', ({ roomId, data }) => {
+        if (!roomId || !data) return;
+        socket.to(roomId).emit('p2p-relay', { from: socket.id, data });
     });
 
     socket.on('disconnect', () => {

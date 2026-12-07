@@ -5,6 +5,7 @@ let connectedPeers = {};
 let myUserInfo = {};
 let activeHostConn = null;
 let selectedReceiverFile = null;
+let useSocketRelay = false;
 
 // STUN + TURN Servers added to bypass Hotspot / Mobile Data Blocks
 const peerConfig = {
@@ -12,6 +13,7 @@ const peerConfig = {
         iceServers: [
             { urls: 'stun:stun.l.google.com:19302' },
             { urls: 'stun:stun1.l.google.com:19302' },
+            { urls: 'stun:stun2.l.google.com:19302' },
             {
                 urls: "turn:openrelay.metered.ca:80",
                 username: "openrelayproject",
@@ -187,15 +189,23 @@ async function handleIncomingData(data) {
     }
 }
 
-// Shared encrypted file sender over PeerJS DataConnection(s)
-async function sendFileOverConnections(file, connections) {
-    if (!file || connections.length === 0) return;
+// Incoming encrypted chunks via Socket.IO relay fallback
+socket.on('p2p-relay', async (payload) => {
+    if (payload && payload.data) {
+        await handleIncomingData(payload.data);
+    }
+});
 
-    for (const conn of connections) {
-        if (!conn || !conn.open) {
-            alert("Connection open ho raha hai! Kripya 1 second baad dobara try karein.");
-            return;
-        }
+// Shared encrypted file sender over PeerJS DataConnection(s) with Socket.IO fallback
+async function sendFileOverConnections(file, connections) {
+    if (!file) return;
+
+    const openConns = (connections || []).filter((c) => c && c.open);
+    const canSendViaRelay = Boolean(roomCode);
+
+    if (openConns.length === 0 && !canSendViaRelay) {
+        alert("Room connection ready nahi hai!");
+        return;
     }
 
     statusBox.classList.remove('hidden');
@@ -206,34 +216,40 @@ async function sendFileOverConnections(file, connections) {
     const chunkSize = 128 * 1024;
     startTime = Date.now();
 
-    for (const conn of connections) {
-        conn.send({
-            type: 'header',
-            filename: file.name,
-            size: file.size,
-            fileType: file.type || 'application/octet-stream',
-            key: exportedKey
-        });
+    const dispatchPacket = (packet) => {
+        if (openConns.length > 0 && !useSocketRelay) {
+            openConns.forEach((conn) => conn.send(packet));
+        } else if (roomCode) {
+            socket.emit('p2p-relay', { roomId: roomCode, data: packet });
+        }
+    };
 
-        let offset = 0;
-        const readSlice = (o) => {
-            const slice = file.slice(o, o + chunkSize);
-            const reader = new FileReader();
-            reader.onload = async (event) => {
-                const encryptedChunkBuffer = await encryptChunk(aesKey, event.target.result);
-                conn.send({ type: 'chunk', data: new Uint8Array(encryptedChunkBuffer) });
-                offset += event.target.result.byteLength;
-                updateSpeed(offset, file.size, file.name, file.size, true);
-                if (offset < file.size) {
-                    setTimeout(() => readSlice(offset), 0);
-                } else {
-                    conn.send({ type: 'eof' });
-                }
-            };
-            reader.readAsArrayBuffer(slice);
+    dispatchPacket({
+        type: 'header',
+        filename: file.name,
+        size: file.size,
+        fileType: file.type || 'application/octet-stream',
+        key: exportedKey
+    });
+
+    let offset = 0;
+    const readSlice = (o) => {
+        const slice = file.slice(o, o + chunkSize);
+        const reader = new FileReader();
+        reader.onload = async (event) => {
+            const encryptedChunkBuffer = await encryptChunk(aesKey, event.target.result);
+            dispatchPacket({ type: 'chunk', data: new Uint8Array(encryptedChunkBuffer) });
+            offset += event.target.result.byteLength;
+            updateSpeed(offset, file.size, file.name, file.size, true);
+            if (offset < file.size) {
+                setTimeout(() => readSlice(offset), 0);
+            } else {
+                dispatchPacket({ type: 'eof' });
+            }
         };
-        readSlice(0);
-    }
+        reader.readAsArrayBuffer(slice);
+    };
+    readSlice(0);
 }
 
 window.addEventListener('DOMContentLoaded', () => {
@@ -297,6 +313,10 @@ senderBtn.addEventListener('click', () => {
 
     socket.on('peer-joined', (data) => {
         statusText.innerText = `${data.userInfo.name} joined!`;
+        if (data.socketId) {
+            peersContainer.classList.remove('hidden');
+            dropZone.classList.remove('hidden');
+        }
     });
 
     socket.on('peer-left', (data) => {
@@ -396,15 +416,22 @@ socket.on('room-joined-success', (roomId) => {
     statusBox.classList.remove('hidden');
     leaveBtn.classList.remove('hidden');
 
-    // Room join hote hi file send box show karein
     joinedRoomLabel.innerText = roomId;
     joinedRoomActions.classList.remove('hidden');
     statusText.innerText = "Room joined! Establishing P2P link... ⏳";
+    useSocketRelay = false;
 
     if (peer) {
         try { peer.destroy(); } catch (_) {}
     }
     peer = new Peer(peerConfig);
+
+    const fallbackTimer = setTimeout(() => {
+        if (!activeHostConn || !activeHostConn.open) {
+            useSocketRelay = true;
+            statusText.innerText = "Relay mode ready! File send karne ke liye ready 🟢";
+        }
+    }, 5000);
 
     peer.on('open', () => {
         const senderPeerId = 'synexa-sender-' + roomId;
@@ -412,7 +439,9 @@ socket.on('room-joined-success', (roomId) => {
         activeHostConn = conn;
 
         conn.on('open', () => {
-            statusText.innerText = "Connected! Send ya Receive karne ke liye ready 🟢";
+            clearTimeout(fallbackTimer);
+            useSocketRelay = false;
+            statusText.innerText = "Connected (P2P)! Send ya Receive karne ke liye ready 🟢";
             conn.send({ type: 'metadata', userInfo: myUserInfo, socketId: socket.id });
         });
 
@@ -427,13 +456,15 @@ socket.on('room-joined-success', (roomId) => {
 
         conn.on('error', (err) => {
             console.error("Peer connection error:", err);
-            statusText.innerText = "P2P connection retry kar raha hai...";
+            useSocketRelay = true;
+            statusText.innerText = "P2P error—Relay mode ready 🟢";
         });
     });
 
     peer.on('error', (err) => {
         console.error("PeerJS error:", err);
-        statusText.innerText = "Peer signaling error: " + err.type;
+        useSocketRelay = true;
+        statusText.innerText = "Peer error—Relay mode ready 🟢";
     });
 });
 
@@ -475,11 +506,11 @@ recSendBtn.addEventListener('click', async () => {
         alert("Pehle file select karein!");
         return;
     }
-    if (!activeHostConn || !activeHostConn.open) {
+    if (!roomCode && (!activeHostConn || !activeHostConn.open)) {
         alert("Room connection ready nahi hai, kripya thoda wait karein!");
         return;
     }
-    await sendFileOverConnections(selectedReceiverFile, [activeHostConn]);
+    await sendFileOverConnections(selectedReceiverFile, activeHostConn ? [activeHostConn] : []);
     recFileInput.value = "";
 });
 
@@ -536,11 +567,11 @@ fileInput.addEventListener('change', async (e) => {
     }
 
     const checkboxes = document.querySelectorAll('.peer-checkbox:checked');
-    if (!file || checkboxes.length === 0) return;
-
     const targetConns = Array.from(checkboxes)
         .map(cb => connectedPeers[cb.value]?.conn)
         .filter(Boolean);
+
+    if (!file || (targetConns.length === 0 && !roomCode)) return;
 
     await sendFileOverConnections(file, targetConns);
 });
