@@ -1,10 +1,11 @@
-const CACHE_NAME = 'synexa-app-v2';
+const CACHE_NAME = 'synexa-app-v6';
 const ASSETS_TO_CACHE = [
     '/',
     '/index.html',
     '/style.css',
     '/script.js',
     '/manifest.json',
+    '/image.png',
     '/icon.png'
 ];
 
