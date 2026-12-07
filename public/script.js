@@ -1,4 +1,4 @@
-const socket = io();
+﻿const socket = io();
 let peer;
 let roomCode;
 let connectedPeers = {};
@@ -262,6 +262,9 @@ senderBtn.addEventListener('click', () => {
     socket.emit('create-room', roomCode);
 
     const myPeerId = 'synexa-sender-' + roomCode;
+    if (peer) {
+        try { peer.destroy(); } catch (_) {}
+    }
     peer = new Peer(myPeerId, peerConfig);
 
     peer.on('open', () => {
@@ -283,6 +286,13 @@ senderBtn.addEventListener('click', () => {
             delete connectedPeers[conn.peer];
             renderPeerList();
         });
+        conn.on('error', (err) => {
+            console.error("Incoming peer connection error:", err);
+        });
+    });
+
+    peer.on('error', (err) => {
+        console.error("Sender PeerJS error:", err);
     });
 
     socket.on('peer-joined', (data) => {
@@ -384,10 +394,18 @@ qrFileInput.addEventListener('change', (e) => {
 socket.on('room-joined-success', (roomId) => {
     receiverUi.classList.add('hidden');
     statusBox.classList.remove('hidden');
-    statusText.innerText = "Connecting devices... ⏳";
     leaveBtn.classList.remove('hidden');
 
+    // Room join hote hi file send box show karein
+    joinedRoomLabel.innerText = roomId;
+    joinedRoomActions.classList.remove('hidden');
+    statusText.innerText = "Room joined! Establishing P2P link... ⏳";
+
+    if (peer) {
+        try { peer.destroy(); } catch (_) {}
+    }
     peer = new Peer(peerConfig);
+
     peer.on('open', () => {
         const senderPeerId = 'synexa-sender-' + roomId;
         const conn = peer.connect(senderPeerId, { reliable: true });
@@ -395,9 +413,6 @@ socket.on('room-joined-success', (roomId) => {
 
         conn.on('open', () => {
             statusText.innerText = "Connected! Send ya Receive karne ke liye ready 🟢";
-            leaveBtn.classList.remove('hidden');
-            joinedRoomLabel.innerText = roomId;
-            joinedRoomActions.classList.remove('hidden');
             conn.send({ type: 'metadata', userInfo: myUserInfo, socketId: socket.id });
         });
 
@@ -407,9 +422,18 @@ socket.on('room-joined-success', (roomId) => {
 
         conn.on('close', () => {
             statusText.innerText = "Host disconnected 🔴";
-            joinedRoomActions.classList.add('hidden');
             activeHostConn = null;
         });
+
+        conn.on('error', (err) => {
+            console.error("Peer connection error:", err);
+            statusText.innerText = "P2P connection retry kar raha hai...";
+        });
+    });
+
+    peer.on('error', (err) => {
+        console.error("PeerJS error:", err);
+        statusText.innerText = "Peer signaling error: " + err.type;
     });
 });
 
